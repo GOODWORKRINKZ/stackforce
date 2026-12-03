@@ -82,6 +82,10 @@ Robot::Robot()
     baselinePitchAccum(0.0f),
     baselineRollAccum(0.0f),
     baselineSampleCount(0),
+    lastRcFrameMs(0),
+    rcLinkOk(false),
+    armGuardPassed(false),
+    lastCanServiceMs(0),
     imuTaskHandle(nullptr),
     controlTaskHandle(nullptr),
     poseMutex(nullptr)
@@ -111,7 +115,7 @@ void Robot::init() {
     
     // Серво
     servos.init();
-    servos.setAngleRange(0, 300);
+    servos.setAngleRange(SERVO_ANGLE_MIN, SERVO_ANGLE_MAX);
     servos.setPluseRange(500, 2500);
     Serial.println("[ROBOT] Серво инициализированы");
     delay(100);
@@ -129,13 +133,11 @@ void Robot::init() {
     delay(1000);  // Даем время сервоприводам установиться
     Serial.println("[ROBOT] Ноги установлены, робот стабилен");
     
-    // IMU - калибровка после установки ног
+    // IMU - калибровка после установки ног.
+    // SF_IMU::init() сам вызывает calGyroOffsets(); второй вызов здесь только удваивал время запуска.
+    Serial.println("[ROBOT] Калибровка гироскопа, не двигайте робота!");
     imu.init();
-    Serial.println("[ROBOT] IMU инициализирован, начинается калибровка гироскопа...");
-    Serial.println("[ROBOT] Не двигайте робота!");
-    delay(500);
-    imu.calGyroOffsets();
-    Serial.println("[ROBOT] Калибровка гироскопа завершена");
+    Serial.println("[ROBOT] IMU инициализирован, гироскоп откалиброван");
 
     // SBUS приемник (библиотека от Денге)
     sbusRx.Begin(SBUSPIN, -1);  // RX пин, TX не используется
@@ -230,6 +232,17 @@ void Robot::setStabilization(bool enabled) {
  */
 void Robot::readRC() {
     if (sbusRx.Read()) {
+        // Кадр с флагом failsafe приёмник шлёт, когда сам потерял пульт: каналам в нём верить нельзя.
+        // Такой кадр не обновляет lastRcFrameMs, и потерю связи обработает checkRcLink().
+        if (sbusRx.failsafe()) {
+            return;
+        }
+        lastRcFrameMs = millis();
+        if (!rcLinkOk) {
+            rcLinkOk = true;
+            Serial.println("[ROBOT] Связь с пультом установлена");
+        }
+
         sbusData = sbusRx.ch();
         
         for(int i = 0; i < 8; i++) {  // Читаем 8 каналов (0-7)
@@ -244,7 +257,20 @@ void Robot::readRC() {
         
         // ARM канал (CH5) - включение/выключение моторов
         // Переключатель в верхнем положении (>1500) = моторы включены
-        bool armState = (rcValues[RC_CH_ARM] > 1500);
+        // Взводить можно только после того, как тумблер побывал в положении «выкл»:
+        // робот не должен поехать сам, если его включили с уже поднятым тумблером
+        // или если связь вернулась после обрыва.
+        const bool armSwitch = (rcValues[RC_CH_ARM] > 1500);
+        if (!armSwitch) {
+            armGuardPassed = true;
+        } else if (!armGuardPassed) {
+            static uint32_t lastArmHintMs = 0;
+            if (millis() - lastArmHintMs > 2000) {
+                Serial.println("[ROBOT] ARM поднят при включении: опустите тумблер и поднимите снова");
+                lastArmHintMs = millis();
+            }
+        }
+        bool armState = armSwitch && armGuardPassed;
         if (armState != motorsEnabled) {
             motorsEnabled = armState;
             Serial.printf("[ROBOT] Моторы %s (ARM CH5 = %d)\n", 
@@ -326,6 +352,61 @@ void Robot::readRC() {
             
             Serial.printf("[ROBOT] Походка: %s (CH6=%d CH7=%d, mode1=%d mode2=%d)\n",
                           gaitName.c_str(), rcValues[RC_CH_MODE1], rcValues[RC_CH_MODE2], mode1, mode2);
+        }
+    }
+}
+
+/**
+ * @brief Выключение моторов при потере связи с пультом
+ *
+ * Без этой проверки последние значения стиков остаются в rcValues навсегда:
+ * если пульт выключился на ходу, робот продолжал ехать с последней командой.
+ */
+void Robot::checkRcLink() {
+    if (!rcLinkOk) {
+        return;  // связи ещё не было или её потеря уже обработана
+    }
+    const uint32_t silence = millis() - lastRcFrameMs;
+    if (silence <= RC_TIMEOUT_MS) {
+        return;
+    }
+
+    rcLinkOk = false;
+    armGuardPassed = false;  // после возврата связи тумблер ARM нужно опустить и поднять
+    motorsEnabled = false;
+    rcValues[RC_CH_FORWARD] = RCCHANNEL_MID;
+    rcValues[RC_CH_TURN] = RCCHANNEL_MID;
+    Serial.printf("[ROBOT] ПОТЕРЯ СВЯЗИ С ПУЛЬТОМ: нет кадров SBUS %lu мс, моторы выключены\n",
+                  (unsigned long)silence);
+    buzzer.play(SOUND_ERROR);
+}
+
+/**
+ * @brief Восстановление CAN после BUS-OFF
+ *
+ * twai_initiate_recovery() только запускает восстановление: когда шина освободится,
+ * драйвер остаётся в состоянии STOPPED, и без twai_start() передача уже не возобновится.
+ */
+void Robot::serviceCAN() {
+    if (!twaiInstalled) {
+        return;
+    }
+    const uint32_t now = millis();
+    if (now - lastCanServiceMs < 500) {
+        return;
+    }
+    lastCanServiceMs = now;
+
+    twai_status_info_t status;
+    if (twai_get_status_info(&status) != ESP_OK) {
+        return;
+    }
+    if (status.state == TWAI_STATE_BUS_OFF) {
+        Serial.println("[CAN] BUS-OFF: запускаю восстановление шины");
+        twai_initiate_recovery();
+    } else if (status.state == TWAI_STATE_STOPPED) {
+        if (twai_start() == ESP_OK) {
+            Serial.println("[CAN] Шина восстановлена, драйвер перезапущен");
         }
     }
 }
@@ -690,8 +771,11 @@ void Robot::sendToAux() {
     
     // Упаковка данных для aux контроллера (задние моторы M2, M3)
     // M2/M3 получают ТЕ ЖЕ команды что M0/M1 для 4WD режима
-    int16_t motor2Cmd = (int16_t)lastRightCmd;   // M2 = копия M0 (левые)
-    int16_t motor3Cmd = (int16_t)lastLeftCmd;  // M3 = копия M1 (правые)
+    // ВНИМАНИЕ: команды идут крест-накрест — M2 получает команду M1, M3 получает команду M0.
+    // Возможно, так и задумано из-за развёрнутой задней половины, но прежний комментарий
+    // утверждал обратное (см. docs/CODE_REVIEW.md, пункт 9).
+    int16_t motor2Cmd = (int16_t)lastRightCmd;
+    int16_t motor3Cmd = (int16_t)lastLeftCmd;
     
     tx_msg.data[0] = motion.mode;
     tx_msg.data[1] = (motor2Cmd >> 8) & 0xFF;  // High byte
@@ -721,11 +805,7 @@ void Robot::sendToAux() {
                               status.state, status.tx_error_counter, status.rx_error_counter,
                               status.tx_failed_count, status.arb_lost_count);
                 
-                // Если CAN в BUS-OFF состоянии - переинициализируем
-                if (status.state == TWAI_STATE_BUS_OFF) {
-                    Serial.println("[CAN] ⚠ BUS-OFF detected! Попытка восстановления...");
-                    twai_initiate_recovery();
-                }
+                // Восстановление после BUS-OFF выполняет serviceCAN()
             }
         } else {
             Serial.printf("[CAN] ✗ Неизвестная ошибка: 0x%X\n", result);
@@ -751,11 +831,13 @@ void Robot::update() {
     
     // Чтение датчиков
     readRC();
+    checkRcLink();
     
     // Обновление моторов
     updateMotors();
     
     // Отправка команд aux контроллеру по CAN
+    serviceCAN();
     sendToAux();
     
     // Обновление бузера

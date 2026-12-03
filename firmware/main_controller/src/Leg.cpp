@@ -4,16 +4,36 @@
  */
 
 #include "Leg.h"
-#include <math.h>
+#include <cmath>
+
+namespace {
+
+// moveTo вызывается 400 раз в секунду (4 ноги x 100 Гц). Сообщения об ошибках ограничены
+// двумя в секунду, иначе Serial.printf останавливает контур управления.
+bool legLogAllowed() {
+    static uint32_t lastLogMs = 0;
+    const uint32_t now = millis();
+    if (now - lastLogMs < 500) {
+        return false;
+    }
+    lastLogMs = now;
+    return true;
+}
+
+}  // namespace
 
 /**
  * @brief Конструктор
  */
 Leg::Leg(LegPosition pos, SF_Servo* servoCtrl) 
-    : position(pos), 
-      servos(servoCtrl),
+    : position(pos),
+      servoFrontChannel(0),
+      servoRearChannel(0),
+      servoFrontOffset(0),
+      servoRearOffset(0),
       currentX(0),
-      currentY(70)
+      currentY(70),
+      servos(servoCtrl)
 {
     // Настройка каналов серво и смещений в зависимости от позиции ноги
     switch(position) {
@@ -91,6 +111,12 @@ bool Leg::calculateIK(float x, float y, float& alphaOut, float& betaOut) {
     if (beta1 >= 0 && beta1 <= PI / 4) betaOut = beta1;
     else betaOut = beta2;
 
+    // При (a + c) == 0 или (d + f) == 0 формула даёт 0/0, например в точке X=-20, Y=100.
+    // NaN нельзя превращать в угол сервопривода.
+    if (!std::isfinite(alphaOut) || !std::isfinite(betaOut)) {
+        return false;
+    }
+
     return true;
 }
 
@@ -98,15 +124,13 @@ bool Leg::calculateIK(float x, float y, float& alphaOut, float& betaOut) {
  * @brief Переместить ногу в указанную позицию
  */
 bool Leg::moveTo(float x, float y) {
-    constexpr float kLogThreshold = 0.5f;  // avoid spamming logs on tiny corrections
-    const float prevX = currentX;
-    const float prevY = currentY;
-    const bool targetChanged = (fabsf(x - prevX) > kLogThreshold) || (fabsf(y - prevY) > kLogThreshold);
-
     float targetX = x;
     float targetY = y;
     const bool isFrontLeg = (position == LegPosition::FRONT_LEFT || position == LegPosition::FRONT_RIGHT);
     if (isFrontLeg) {
+        // ВНИМАНИЕ: высота передних ног зеркалится вокруг середины диапазона (110 мм):
+        // команда 70 мм даёт передним ногам 150 мм, задним 70 мм. Поведение сохранено как было;
+        // почему это, скорее всего, подмена настоящей ошибки — см. docs/CODE_REVIEW.md, пункт 1.
         targetY = (ROBOT_LOWEST_FOR_MOT + ROBOT_HIGHEST) - targetY;
     }
     targetY = _constrain(targetY, ROBOT_LOWEST_FOR_MOT, ROBOT_HIGHEST);
@@ -115,7 +139,9 @@ bool Leg::moveTo(float x, float y) {
     
     // Вычислить обратную кинематику
     if (!calculateIK(targetX, targetY, alpha, beta)) {
-        Serial.printf("[LEG] Ошибка IK для ноги %d: X=%.1f Y=%.1f\n", (int)position, x, y);
+        if (legLogAllowed()) {
+            Serial.printf("[LEG] Ошибка IK для ноги %d: X=%.1f Y=%.1f\n", (int)position, x, y);
+        }
         return false;
     }
     
@@ -136,9 +162,24 @@ bool Leg::moveTo(float x, float y) {
         servoRearAngle = 270 - alphaAngle;
     }
     
-    // Применение калибровочных смещений и установка серво
-    servos->setAngle(servoFrontChannel, servoFrontAngle + servoFrontOffset);
-    servos->setAngle(servoRearChannel, servoRearAngle + servoRearOffset);
+    // Применение калибровочных смещений
+    const int16_t frontCommand = servoFrontAngle + servoFrontOffset;
+    const int16_t rearCommand = servoRearAngle + servoRearOffset;
+
+    // SF_Servo::setAngle молча пропускает угол вне диапазона (а отрицательный превращается в 65 тысяч).
+    // Если уйдёт только один из двух углов, пятизвенник упрётся во второй сервопривод,
+    // поэтому двигаем либо оба, либо ни одного.
+    if (frontCommand < SERVO_ANGLE_MIN || frontCommand > SERVO_ANGLE_MAX ||
+        rearCommand < SERVO_ANGLE_MIN || rearCommand > SERVO_ANGLE_MAX) {
+        if (legLogAllowed()) {
+            Serial.printf("[LEG] Нога %d: угол вне диапазона (перед=%d, зад=%d) для X=%.1f Y=%.1f\n",
+                          (int)position, frontCommand, rearCommand, x, y);
+        }
+        return false;
+    }
+
+    servos->setAngle(servoFrontChannel, (uint16_t)frontCommand);
+    servos->setAngle(servoRearChannel, (uint16_t)rearCommand);
     
     // Сохранение текущей позиции
     currentX = x;
