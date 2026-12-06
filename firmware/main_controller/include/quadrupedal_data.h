@@ -36,6 +36,9 @@
 #define RCCHANNEL3_MID 992
 #define RCCHANNEL3_MAX 1811
 
+// Если кадров SBUS нет дольше этого времени, связь считается потерянной: моторы выключаются
+#define RC_TIMEOUT_MS 500
+
 // Мэппинг каналов SBUS (индексы массива 0-15)
 // CH1 = sbus.ch[0], CH2 = sbus.ch[1], и т.д.
 #define RC_CH_FORWARD    1     // CH2 - вперед/назад (индекс 1)
@@ -64,6 +67,10 @@
 #define SERVO_BL_REAR  1   // Back Left Rear (физически был FR)
 #define SERVO_BR_FRONT 11  // Back Right Front (физически был FL)
 #define SERVO_BR_REAR  10  // Back Right Rear (физически был FL)
+
+// Рабочий диапазон углов сервопривода (градусы). Угол вне диапазона SF_Servo::setAngle не отправляет.
+#define SERVO_ANGLE_MIN 0
+#define SERVO_ANGLE_MAX 300
 
 // Режимы работы робота
 #define ROBOTMODE_DISABLE 0
@@ -96,9 +103,6 @@
 #define SERVO_BL_REAR_OFFSET  -147  // CH1 (физически был FR)
 #define SERVO_BR_FRONT_OFFSET -108  // CH11 (физически был FL)
 #define SERVO_BR_REAR_OFFSET  -23   // CH10 (физически был FL)
-
-// ==================== ГЛОБАЛЬНЫЕ ПЕРЕМЕННЫЕ ====================
-extern int RCValue[6];  // Значения каналов RC
 
 // ==================== СТРУКТУРЫ ДАННЫХ ====================
 

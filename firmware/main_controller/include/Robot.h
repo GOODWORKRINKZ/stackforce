@@ -104,9 +104,17 @@ private:
     float baselinePitchAccum;
     float baselineRollAccum;
     uint16_t baselineSampleCount;
+
+    // Связь с пультом и CAN
+    uint32_t lastRcFrameMs;             // Время последнего достоверного кадра SBUS
+    bool rcLinkOk;                      // Кадры SBUS приходят
+    bool armGuardPassed;                // Тумблер ARM был в положении «выкл» после появления связи
+    uint32_t lastCanServiceMs;          // Последняя проверка состояния CAN
     
     // Приватные методы
     void readRC();                      // Чтение RC
+    void checkRcLink();                 // Выключение моторов при потере связи с пультом
+    void serviceCAN();                  // Восстановление CAN после BUS-OFF
     robotposeparam readIMU();           // Чтение IMU
     float lowPassFilter(float current, float previous) const;
     void updateStabilization(const robotposeparam& poseData); // Обновление стабилизации
